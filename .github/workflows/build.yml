@@ -50,6 +50,16 @@ jobs:
           for d in dist/*/; do cp varvara_libretro.info "$d"; done
           cd dist && for d in */; do zip -r "varvara_libretro_${d%/}.zip" "$d"; done
 
+      - name: Publish binaries to the builds branch
+        if: github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p /tmp/out && cp -r dist/* /tmp/out/
+          cd /tmp/out
+          git init -q -b builds
+          git add -A
+          git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -q -m "Build ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" builds
+
       - uses: actions/upload-artifact@v4
         with:
           name: varvara-libretro
