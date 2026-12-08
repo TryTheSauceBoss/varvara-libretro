@@ -1,0 +1,49 @@
+|0100
+ #f0f8 #08 DEO2 #f00c #0a DEO2 #f004 #0c DEO2
+ #0140 #22 DEO2 #00c8 #24 DEO2
+ ;on-ctrl #80 DEO2 ;on-mouse #90 DEO2 ;on-frame #20 DEO2 ;on-audio #30 DEO2
+ #1234 INC2 #1235 chk
+ #0003 #0004 MUL2 #000c chk
+ #0010 #0003 DIV2 #0005 chk
+ #0001 #0000 DIV2 #0000 chk
+ #00ff #40 SFT2 #0ff0 chk
+ #0ff0 #04 SFT2 #00ff chk
+ #01 #02 #03 ROT NIP NIP #00 SWP #0001 chk
+ #0005 INC2k ADD2 #000b chk
+ #0042 STH2 #0000 STH2r ADD2 #0042 chk
+ #abcd #10 STZ2 #10 LDZ2 #abcd chk
+ #beef ;var STA2 ;var LDA2 #beef chk
+ #cafe ,var2 STR2 ,var2 LDR2 #cafe chk
+ !skip @var2 0000 @skip
+ #01 ?yes #0000 #0001 chk !jdone @yes #0001 #0001 chk @jdone
+ #0003 #0005 SWP2 SUB2 #0002 chk
+ #0003 #0005 OVR2 ADD2 ADD2 #000b chk
+ #f0 #0f ORA #ff EQU #00 SWP #0001 chk
+ #1234 #ff00 AND2 #1200 chk
+ #00ff #0ff0 EOR2 #0f0f chk
+ #0001 #0002 LTH2 #0002 #0001 GTH2 AND #00 SWP #0001 chk
+ ;cmd #02 DEO2 ;buf LDA2 #7a7a chk
+ ;fname #a8 DEO2 #0002 #aa DEO2 ;wdata #ae DEO2 #a2 DEI2 #0002 chk
+ ;fname #b8 DEO2 #0002 #ba DEO2 ;rbuf #bc DEO2 #b2 DEI2 #0002 chk
+ ;rbuf LDA2 #6869 chk
+ #0a #18 DEO
+ #0010 #3a DEO2 ;wave #3c DEO2 #ff #3e DEO #1101 #38 DEO2 #bc #3f DEO
+ #0010 #28 DEO2 #0010 #2a DEO2 ;sprite #2c DEO2 #01 #26 DEO
+ #08 #00
+ @loop #41 #2f DEO INC GTHk ,loop JCN
+ POP2
+ #0100 #28 DEO2 #00a0 #2a DEO2 #82 #2e DEO
+ BRK
+@chk EQU2 ?ok #46 #18 DEO JMP2r @ok #50 #18 DEO JMP2r
+@on-ctrl #43 #18 DEO #82 DEI #30 ADD #18 DEO #83 DEI DUP ?has POP #0a #18 DEO BRK @has #18 DEO #0a #18 DEO BRK
+@on-mouse #96 DEI ?down BRK @down #4d #18 DEO #0a #18 DEO BRK
+@on-audio #41 #18 DEO #55 #18 DEO #0a #18 DEO BRK
+@on-frame BRK
+@sprite 3c 42 81 81 81 81 42 3c
+@wave 00 10 20 30 40 50 60 70 80 90 a0 b0 c0 d0 e0 f0
+@var 0000
+@cmd 00 0004 0000 =buf 7a
+@buf 0000 0000
+@fname "out.txt 00
+@wdata 6869
+@rbuf 0000

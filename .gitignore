@@ -1,0 +1,8 @@
+libretro.h
+*.so
+*.dll
+libs/
+obj/
+dist/
+test/harness
+test/test.rom
