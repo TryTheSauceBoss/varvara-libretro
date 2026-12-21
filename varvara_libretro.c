@@ -40,7 +40,7 @@ typedef uint32_t Uint32;
 #define RAM_BANKS 16
 #define BANK_SIZE 0x10000
 #define STEP_LIMIT 80000000UL
-#define SCREEN_MAX 2048
+#define SCREEN_MAX 1024
 #define SAMPLE_RATE 44100
 #define FPS 60
 #define FRAMES_PER_RUN (SAMPLE_RATE / FPS)
@@ -307,6 +307,18 @@ static void system_deo(Uint8 p)
 	case 0x04: wst.ptr = dev[0x04]; break;
 	case 0x05: rst.ptr = dev[0x05]; break;
 	case 0x08: case 0x09: case 0x0a: case 0x0b: case 0x0c: case 0x0d: system_palette(); break;
+	case 0x07: { /* metadata: a version byte followed by text */
+		char meta[256];
+		Uint16 addr = PEEK2(dev + 0x06);
+		int i;
+		for(i = 0; i < 255 && ram[(Uint16)(addr + 1 + i)]; i++) {
+			char c = (char)ram[(Uint16)(addr + 1 + i)];
+			meta[i] = c == '\n' ? ' ' : c;
+		}
+		meta[i] = 0;
+		if(i) core_log(RETRO_LOG_INFO, "ROM: %s\n", meta);
+		break;
+	}
 	case 0x0e: system_debug(); break;
 	case 0x0f:
 		if(dev[0x0f]) { halted = 1; shutdown_requested = 1; }
@@ -457,47 +469,127 @@ static void screen_render(void)
 
 /* ------------------------------------------------------------------ */
 /* Audio devices (0x30-0x60)                                           */
+/*
+ * Ports per channel: 0 vector, 2 position, 4 output, 8 adsr, a length,
+ * c addr, e volume, f pitch. Writing pitch starts a note (pitch 0 releases).
+ * Pitch tuning matches the reference: short samples (<=256 bytes) are
+ * single-cycle waveforms, longer ones are 44.1kHz recordings of middle C.
+ * ADSR: each nibble is a duration in 15ths of a second; attack ramps
+ * 0->1, decay 1->0.5, sustain holds 0.5, release 0.5->0.
+ */
+
+#define CROSSFADE 200
 
 typedef struct {
-	Uint16 addr;
-	Uint16 len;
+	Uint8 samples[0x10000];  /* snapshot of the sample when the note started */
+	Uint32 len;
 	double pos, inc;
 	double vol_l, vol_r;
 	Uint32 age;              /* samples since note start */
 	Uint32 a, d, s, r;       /* cumulative envelope boundaries in samples */
-	int loop, active, use_env;
-	double env;
+	Uint32 rel_len;          /* release length for a note-off */
+	Uint32 rel_age;
+	double rel_from;
+	int loop, active, use_env, released;
 	int ended;               /* note just finished; fire vector */
+	double env;
+	float cf[CROSSFADE * 2]; /* tail of the previous note, faded out */
+	int cf_pos;
 } AudioChannel;
 
 static AudioChannel chan[4];
 
 static double note_freq(int note) { return 440.0 * pow(2.0, (note - 69) / 12.0); }
 
+/* Envelope level for the current sample, or -1 when the note is over */
+static double envelope(AudioChannel *c)
+{
+	Uint32 t = c->age;
+	if(c->released) {
+		if(c->rel_age >= c->rel_len) return -1.0;
+		return c->rel_from * (1.0 - (double)c->rel_age / c->rel_len);
+	}
+	if(!c->use_env) return 1.0;
+	if(t < c->a) return (double)t / c->a;
+	if(t < c->d) return 1.0 - 0.5 * (double)(t - c->a) / (c->d - c->a);
+	if(t < c->s) return 0.5;
+	if(t < c->r) return 0.5 - 0.5 * (double)(t - c->s) / (c->r - c->s);
+	return -1.0;
+}
+
+/* Produce one stereo frame from a channel and advance it */
+static void channel_step(AudioChannel *c, double *l, double *r)
+{
+	double e, smp;
+	Uint32 i0, i1;
+	double frac;
+	*l = *r = 0;
+	if(!c->active) return;
+	e = envelope(c);
+	if(e < 0) { c->active = 0; c->ended = 1; c->env = 0; return; }
+	c->env = e;
+	if(c->pos < c->len) {
+		i0 = (Uint32)c->pos;
+		i1 = i0 + 1;
+		if(i1 >= c->len) i1 = c->loop ? 0 : i0;
+		frac = c->pos - i0;
+		smp = (c->samples[i0] * (1.0 - frac) + c->samples[i1] * frac - 128.0) / 128.0;
+		*l = smp * e * c->vol_l;
+		*r = smp * e * c->vol_r;
+	}
+	c->pos += c->inc;
+	c->age++;
+	if(c->released) c->rel_age++;
+	if(c->pos >= c->len) {
+		if(c->loop) {
+			while(c->pos >= c->len) c->pos -= c->len;
+		} else if(!c->use_env && !c->released) {
+			/* no envelope: the note ends with the sample */
+			c->active = 0; c->ended = 1; c->env = 0;
+		}
+	}
+}
+
 static void audio_start(int ch)
 {
 	AudioChannel *c = &chan[ch];
 	Uint8 *d = dev + 0x30 + ch * 0x10;
 	Uint8 pitch = d[0xf];
-	int note = pitch & 0x7f;
-	Uint16 adsr = PEEK2(d + 0x8);
+	int note = pitch & 0x7f, i;
+	Uint16 adsr = PEEK2(d + 0x8), addr = PEEK2(d + 0xc);
 	Uint32 step = SAMPLE_RATE / 15;
-	double f;
 
-	c->addr = PEEK2(d + 0xc);
+	/* capture the old note's next frames so the switch doesn't click */
+	for(i = 0; i < CROSSFADE; i++) {
+		double l, r;
+		channel_step(c, &l, &r);
+		c->cf[i * 2] = (float)l;
+		c->cf[i * 2 + 1] = (float)r;
+	}
+	c->cf_pos = 0;
+	c->ended = 0;
+
+	if(pitch == 0) { /* note off: release from the current level */
+		if(c->active && !c->released) {
+			c->released = 1;
+			c->rel_from = c->env;
+			c->rel_age = 0;
+			c->rel_len = step * (adsr & 0xf);
+			if(!c->rel_len) c->rel_len = 1;
+		}
+		return;
+	}
+	if(note < 20) note = 20;
 	c->len = PEEK2(d + 0xa);
+	for(i = 0; i < (int)c->len; i++) c->samples[i] = ram[(Uint16)(addr + i)];
 	c->vol_l = (d[0xe] >> 4) / 15.0;
 	c->vol_r = (d[0xe] & 0xf) / 15.0;
 	c->loop = !(pitch & 0x80);
-	if(note < 20 || c->len == 0) { /* note off */
-		c->active = 0;
-		return;
-	}
-	f = note_freq(note);
-	if(c->len <= 256) /* short sample = single-cycle waveform */
-		c->inc = c->len * f / SAMPLE_RATE;
-	else /* long sample recorded at 44.1kHz, middle C = native speed */
-		c->inc = f / note_freq(60);
+	if(c->len == 0) { c->active = 0; return; }
+	if(c->len <= 256)
+		c->inc = c->len * note_freq(note) / SAMPLE_RATE;
+	else
+		c->inc = note_freq(note) / note_freq(60);
 	c->a = step * (adsr >> 12);
 	c->d = c->a + step * ((adsr >> 8) & 0xf);
 	c->s = c->d + step * ((adsr >> 4) & 0xf);
@@ -505,20 +597,9 @@ static void audio_start(int ch)
 	c->use_env = adsr != 0;
 	c->pos = 0;
 	c->age = 0;
+	c->released = 0;
 	c->env = c->use_env ? 0.0 : 1.0;
 	c->active = 1;
-	c->ended = 0;
-}
-
-static double envelope(AudioChannel *c)
-{
-	Uint32 t = c->age;
-	if(!c->use_env) return 1.0;
-	if(t < c->a) return (double)t / c->a;
-	if(t < c->d) return 1.0 - 0.5 * (double)(t - c->a) / (c->d - c->a);
-	if(t < c->s) return 0.5;
-	if(t < c->r) return 0.5 - 0.5 * (double)(t - c->s) / (c->r - c->s);
-	return -1.0; /* done */
 }
 
 static void audio_mix(int16_t *out, int frames)
@@ -528,23 +609,16 @@ static void audio_mix(int16_t *out, int frames)
 		double l = 0, r = 0;
 		for(ch = 0; ch < 4; ch++) {
 			AudioChannel *c = &chan[ch];
-			double smp, e;
-			if(!c->active) continue;
-			e = envelope(c);
-			if(e < 0) { c->active = 0; c->ended = 1; c->env = 0; continue; }
-			c->env = e;
-			smp = (ram[(Uint16)(c->addr + (Uint32)c->pos)] - 128) / 128.0;
-			l += smp * e * c->vol_l;
-			r += smp * e * c->vol_r;
-			c->pos += c->inc;
-			c->age++;
-			if(c->pos >= c->len) {
-				if(c->loop || c->use_env) {
-					while(c->pos >= c->len) c->pos -= c->len;
-				} else {
-					c->active = 0; c->ended = 1; c->env = 0;
-				}
+			double cl, cr;
+			channel_step(c, &cl, &cr);
+			if(c->cf_pos < CROSSFADE) {
+				double x = (double)c->cf_pos / CROSSFADE;
+				cl = cl * x + c->cf[c->cf_pos * 2] * (1.0 - x);
+				cr = cr * x + c->cf[c->cf_pos * 2 + 1] * (1.0 - x);
+				c->cf_pos++;
 			}
+			l += cl;
+			r += cr;
 		}
 		l *= 0.35; r *= 0.35;
 		if(l > 1) l = 1;
@@ -563,7 +637,7 @@ static Uint8 audio_dei(int ch, Uint8 p)
 	switch(p) {
 	case 0x2: return (Uint8)((Uint16)c->pos >> 8);
 	case 0x3: return (Uint8)((Uint16)c->pos);
-	case 0x4: return c->active ? (Uint8)(c->env * 255 * (c->vol_l + c->vol_r) / 2) : 0;
+	case 0x4: return c->active ? (Uint8)(c->env * 255) : 0;
 	}
 	return d[p];
 }
@@ -578,6 +652,15 @@ static void audio_deo(int ch, Uint8 p)
 
 static void controller_key(Uint8 c)
 {
+	/* ROMs without a controller vector but with a console vector are
+	 * command-line style programs: feed typed keys to them as stdin */
+	if(!PEEK2(dev + 0x80) && PEEK2(dev + 0x10)) {
+		dev[0x12] = c;
+		dev[0x17] = 1;
+		uxn_eval(PEEK2(dev + 0x10));
+		dev[0x17] = 0;
+		return;
+	}
 	dev[0x83] = c;
 	uxn_eval(PEEK2(dev + 0x80));
 	dev[0x83] = 0;
@@ -589,6 +672,14 @@ static volatile Uint8 keyq[KEYQ];
 static volatile unsigned keyq_w, keyq_r;
 static volatile Uint8 kb_mods; /* 0x01 ctrl 0x02 alt 0x04 shift 0x08 home */
 static volatile Uint8 kb_arrows; /* 0x10 up 0x20 down 0x40 left 0x80 right */
+
+static void queue_key(Uint8 ch)
+{
+	if(ch && ((keyq_w + 1) % KEYQ) != keyq_r) {
+		keyq[keyq_w] = ch;
+		keyq_w = (keyq_w + 1) % KEYQ;
+	}
+}
 
 static void keyboard_cb(bool down, unsigned keycode, uint32_t character, uint16_t mods)
 {
@@ -616,17 +707,217 @@ static void keyboard_cb(bool down, unsigned keycode, uint32_t character, uint16_
 	}
 	if(!down) return;
 	if(!ch && character > 0 && character < 0x80) ch = (Uint8)character;
-	if(ch && ((keyq_w + 1) % KEYQ) != keyq_r) {
-		keyq[keyq_w] = ch;
-		keyq_w = (keyq_w + 1) % KEYQ;
+	queue_key(ch);
+}
+
+/* ---------------- On-screen keyboard ---------------- */
+
+#include "osk_font.h"
+
+enum { OSK_CHAR, OSK_SHIFT, OSK_CAPS, OSK_DONE };
+typedef struct { const char *label; const char *shift_label; Uint8 ch, sch; int w, kind; } OskKey;
+
+#define K(c, s) {NULL, NULL, c, s, 1, OSK_CHAR}
+static const OskKey osk_row0[] = {K('`','~'),K('1','!'),K('2','@'),K('3','#'),K('4','$'),K('5','%'),K('6','^'),K('7','&'),K('8','*'),K('9','('),K('0',')'),K('-','_'),K('=','+')};
+static const OskKey osk_row1[] = {K('q','Q'),K('w','W'),K('e','E'),K('r','R'),K('t','T'),K('y','Y'),K('u','U'),K('i','I'),K('o','O'),K('p','P'),K('[','{'),K(']','}'),K('\\','|')};
+static const OskKey osk_row2[] = {K('a','A'),K('s','S'),K('d','D'),K('f','F'),K('g','G'),K('h','H'),K('j','J'),K('k','K'),K('l','L'),K(';',':'),K('\'','"'),{"Enter","Enter",0x0d,0x0d,2,OSK_CHAR}};
+static const OskKey osk_row3[] = {{"Shift","SHIFT",0,0,3,OSK_SHIFT},K('z','Z'),K('x','X'),K('c','C'),K('v','V'),K('b','B'),K('n','N'),K('m','M'),K(',','<'),K('.','>'),K('/','?')};
+static const OskKey osk_row4[] = {{"Esc","Esc",0x1b,0x1b,2,OSK_CHAR},{"Tab","Tab",0x09,0x09,2,OSK_CHAR},{"Space","Space",' ',' ',3,OSK_CHAR},{"Del","Del",0x08,0x08,2,OSK_CHAR},{"Caps","CAPS",0,0,2,OSK_CAPS},{"Done","Done",0,0,2,OSK_DONE}};
+#undef K
+static const OskKey *osk_rows[5] = {osk_row0, osk_row1, osk_row2, osk_row3, osk_row4};
+static const int osk_row_len[5] = {13, 13, 12, 11, 6};
+#define OSK_COLS 13
+#define OSK_ROWS 5
+
+static int osk_open, osk_row, osk_col, osk_shift, osk_caps;
+static int osk_toggle_id = 14; /* RETRO_DEVICE_ID_JOYPAD_L3 */
+static Uint32 osk_prev_pad;
+static int osk_repeat_dir, osk_repeat_timer;
+static int osk_touch_held;
+
+static void osk_geometry(int *x0, int *y0, int *kw, int *kh)
+{
+	*kw = scr_w / OSK_COLS;
+	*kh = 20;
+	if(*kh * OSK_ROWS > scr_h * 3 / 5) *kh = scr_h * 3 / 5 / OSK_ROWS;
+	if(*kh < 4) *kh = 4;
+	if(*kw < 2) *kw = 2;
+	*x0 = (scr_w - *kw * OSK_COLS) / 2;
+	*y0 = scr_h - *kh * OSK_ROWS;
+}
+
+/* key index at a grid column (keys can be wider than one column) */
+static int osk_key_at(int row, int col)
+{
+	int i, x = 0;
+	for(i = 0; i < osk_row_len[row]; i++) {
+		x += osk_rows[row][i].w;
+		if(col < x) return i;
+	}
+	return osk_row_len[row] - 1;
+}
+
+static int osk_key_col(int row, int key)
+{
+	int i, x = 0;
+	for(i = 0; i < key; i++) x += osk_rows[row][i].w;
+	return x;
+}
+
+static void osk_press(int row, int key)
+{
+	const OskKey *k = &osk_rows[row][key];
+	int upper;
+	switch(k->kind) {
+	case OSK_SHIFT: osk_shift = !osk_shift; return;
+	case OSK_CAPS: osk_caps = !osk_caps; return;
+	case OSK_DONE: osk_open = 0; return;
+	}
+	upper = osk_shift;
+	if(k->ch >= 'a' && k->ch <= 'z') upper ^= osk_caps;
+	queue_key(upper ? k->sch : k->ch);
+	osk_shift = 0;
+}
+
+static void osk_move(int dir)
+{
+	int col = osk_key_col(osk_row, osk_col);
+	switch(dir) {
+	case 0: osk_row = (osk_row + OSK_ROWS - 1) % OSK_ROWS; osk_col = osk_key_at(osk_row, col); break;
+	case 1: osk_row = (osk_row + 1) % OSK_ROWS; osk_col = osk_key_at(osk_row, col); break;
+	case 2: osk_col = (osk_col + osk_row_len[osk_row] - 1) % osk_row_len[osk_row]; break;
+	case 3: osk_col = (osk_col + 1) % osk_row_len[osk_row]; break;
 	}
 }
 
-static Uint8 last_buttons;
+/* Gamepad control while the keyboard is open */
+static void osk_pad(Uint32 pad)
+{
+	Uint32 pressed = pad & ~osk_prev_pad;
+	int dir = -1;
+	osk_prev_pad = pad;
+	if(pressed & (1u << RETRO_DEVICE_ID_JOYPAD_A)) osk_press(osk_row, osk_col);
+	if(pressed & (1u << RETRO_DEVICE_ID_JOYPAD_B)) queue_key(0x08);
+	if(pressed & (1u << RETRO_DEVICE_ID_JOYPAD_Y)) osk_shift = !osk_shift;
+	if(pressed & (1u << RETRO_DEVICE_ID_JOYPAD_X)) queue_key(' ');
+	if(pressed & (1u << RETRO_DEVICE_ID_JOYPAD_START)) queue_key(0x0d);
+	/* d-pad with auto-repeat */
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_UP)) dir = 0;
+	else if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_DOWN)) dir = 1;
+	else if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_LEFT)) dir = 2;
+	else if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT)) dir = 3;
+	if(dir < 0) { osk_repeat_dir = -1; return; }
+	if(dir != osk_repeat_dir) {
+		osk_repeat_dir = dir;
+		osk_repeat_timer = 18;
+		osk_move(dir);
+	} else if(--osk_repeat_timer <= 0) {
+		osk_repeat_timer = 4;
+		osk_move(dir);
+	}
+}
+
+/* Touch on the keyboard; returns 1 if the touch was used by it */
+static int osk_touch(int px, int py, int down)
+{
+	int x0, y0, kw, kh, row, col, key;
+	osk_geometry(&x0, &y0, &kw, &kh);
+	if(!down) { osk_touch_held = 0; return 0; }
+	if(py < y0 || px < x0 || px >= x0 + kw * OSK_COLS) return osk_touch_held;
+	if(!osk_touch_held) {
+		row = (py - y0) / kh;
+		col = (px - x0) / kw;
+		if(row >= OSK_ROWS) row = OSK_ROWS - 1;
+		key = osk_key_at(row, col);
+		osk_row = row;
+		osk_col = key;
+		osk_press(row, key);
+		osk_touch_held = 1;
+	}
+	return 1;
+}
+
+static void osk_fill(int x, int y, int w, int h, Uint32 color)
+{
+	int i, j;
+	for(j = y; j < y + h; j++) {
+		if(j < 0 || j >= scr_h) continue;
+		for(i = x; i < x + w; i++)
+			if(i >= 0 && i < scr_w) framebuffer[i + j * scr_w] = color;
+	}
+}
+
+static void osk_text(const char *s, int cx, int cy, Uint32 color)
+{
+	int len = (int)strlen(s), x = cx - len * 4, y = cy - 8, i, gx, gy;
+	for(i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		const unsigned char *g;
+		if(c < 32 || c > 126) continue;
+		g = osk_font[c - 32];
+		for(gy = 0; gy < 16; gy++)
+			for(gx = 0; gx < 8; gx++)
+				if(g[gy] & (0x80 >> gx)) {
+					int px = x + i * 8 + gx, py = y + gy;
+					if(px >= 0 && px < scr_w && py >= 0 && py < scr_h)
+						framebuffer[px + py * scr_w] = color;
+				}
+	}
+}
+
+static void osk_draw(void)
+{
+	int x0, y0, kw, kh, row, i, j;
+	osk_geometry(&x0, &y0, &kw, &kh);
+	/* solid backing behind the keyboard */
+	for(j = y0 < 0 ? 0 : y0; j < scr_h; j++)
+		for(i = 0; i < scr_w; i++)
+			framebuffer[i + j * scr_w] = 0xff1a1a1au;
+	for(row = 0; row < OSK_ROWS; row++) {
+		int col = 0;
+		for(i = 0; i < osk_row_len[row]; i++) {
+			const OskKey *k = &osk_rows[row][i];
+			int x = x0 + col * kw, y = y0 + row * kh, w = k->w * kw;
+			int sel = row == osk_row && i == osk_col;
+			int lit = (k->kind == OSK_SHIFT && osk_shift) || (k->kind == OSK_CAPS && osk_caps);
+			Uint32 bg = sel ? 0xffffffffu : lit ? 0xff4a6fa5u : 0xff3a3a3au;
+			Uint32 fg = sel ? 0xff000000u : 0xffffffffu;
+			char buf[16];
+			const char *label;
+			osk_fill(x + 1, y + 1, w - 2, kh - 2, bg);
+			if(k->label) {
+				label = osk_shift ? k->shift_label : k->label;
+				/* shorten long labels on narrow keys */
+				if((int)strlen(label) * 8 > w - 2) {
+					int fit = (w - 2) / 8;
+					if(fit < 1) fit = 1;
+					if(fit > 15) fit = 15;
+					memcpy(buf, label, fit);
+					buf[fit] = 0;
+					label = buf;
+				}
+			} else {
+				int upper = osk_shift;
+				if(k->ch >= 'a' && k->ch <= 'z') upper ^= osk_caps;
+				buf[0] = (char)(upper ? k->sch : k->ch);
+				buf[1] = 0;
+				label = buf;
+			}
+			if(kh >= 12 && kw >= 8) osk_text(label, x + w / 2, y + kh / 2, fg);
+			col += k->w;
+		}
+	}
+}
+
+/* ---------------- Gamepad, mouse ---------------- */
+
+static Uint8 last_buttons[4];
 static double cursor_x, cursor_y;
 static int cursor_speed = 4;
+static int multiplayer;
 static int16_t last_ptr_x, last_ptr_y;
 static Uint8 last_mouse_state;
+static int toggle_prev;
 
 static void mouse_update(int nx, int ny, Uint8 state, int sx, int sy)
 {
@@ -647,28 +938,76 @@ static void mouse_update(int nx, int ny, Uint8 state, int sx, int sy)
 	POKE2(dev + 0x9c, 0);
 }
 
+static Uint32 read_pad(unsigned port)
+{
+	Uint32 bits = 0;
+	unsigned id;
+	for(id = 0; id < 16; id++)
+		if(input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id)) bits |= 1u << id;
+	return bits;
+}
+
+static Uint8 pad_to_varvara(Uint32 pad)
+{
+	Uint8 b = 0;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_A)) b |= 0x01;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_B)) b |= 0x02;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT)) b |= 0x04;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_START)) b |= 0x08;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_UP)) b |= 0x10;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_DOWN)) b |= 0x20;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_LEFT)) b |= 0x40;
+	if(pad & (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT)) b |= 0x80;
+	return b;
+}
+
+static int toggle_down(Uint32 pad)
+{
+	if(osk_toggle_id < 0) return 0;
+	if(osk_toggle_id == 100) /* Select + Start */
+		return (pad & (1u << RETRO_DEVICE_ID_JOYPAD_SELECT)) && (pad & (1u << RETRO_DEVICE_ID_JOYPAD_START));
+	return !!(pad & (1u << osk_toggle_id));
+}
+
 static void process_input(void)
 {
-	Uint8 buttons = 0, state = 0;
+	Uint8 state = 0;
 	int16_t px, py, ax, ay;
-	int sx = 0, sy = 0;
+	int sx = 0, sy = 0, p, ptr_down, tdown, used_by_osk = 0;
+	Uint32 pad0;
 
 	input_poll_cb();
+	pad0 = read_pad(0);
 
-	/* Gamepad -> Varvara controller */
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A)) buttons |= 0x01;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B)) buttons |= 0x02;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT)) buttons |= 0x04;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START)) buttons |= 0x08;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP)) buttons |= 0x10;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN)) buttons |= 0x20;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT)) buttons |= 0x40;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT)) buttons |= 0x80;
-	buttons |= kb_mods | kb_arrows;
-	if(buttons != last_buttons) {
-		last_buttons = buttons;
-		dev[0x82] = buttons;
-		uxn_eval(PEEK2(dev + 0x80));
+	/* on-screen keyboard toggle (edge triggered) */
+	tdown = toggle_down(pad0);
+	if(tdown && !toggle_prev) {
+		osk_open = !osk_open;
+		osk_shift = 0;
+		osk_prev_pad = pad0; /* don't treat held buttons as new presses */
+	}
+	toggle_prev = tdown;
+
+	/* Player 1 (+ keyboard modifiers) and optionally players 2-4.
+	 * Events carry the player id in port 0x84; afterwards the ports are
+	 * restored to player 1 so single-player ROMs keep working. */
+	for(p = 0; p < (multiplayer ? 4 : 1); p++) {
+		Uint32 pad = p ? read_pad(p) : pad0;
+		Uint8 b;
+		if(p == 0 && osk_open) {
+			if(!tdown) osk_pad(pad);
+			pad = 0;
+		}
+		b = pad_to_varvara(pad);
+		if(p == 0) b |= kb_mods | kb_arrows;
+		if(b != last_buttons[p]) {
+			last_buttons[p] = b;
+			dev[0x84] = (Uint8)p;
+			dev[0x82] = b;
+			uxn_eval(PEEK2(dev + 0x80));
+			dev[0x84] = 0;
+			dev[0x82] = last_buttons[0];
+		}
 	}
 	while(keyq_r != keyq_w) {
 		Uint8 c = keyq[keyq_r];
@@ -679,8 +1018,15 @@ static void process_input(void)
 	/* Mouse: touchscreen/pointer, real mouse, or right stick + R1/L1 */
 	px = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
 	py = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
-	if(input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) ||
-		((px != last_ptr_x || py != last_ptr_y) && (px || py))) {
+	ptr_down = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+	if(osk_open) {
+		int tx = (int)((px + 0x7fff) * (double)scr_w / 0xfffe);
+		int ty = (int)((py + 0x7fff) * (double)scr_h / 0xfffe);
+		used_by_osk = osk_touch(tx, ty, ptr_down);
+	} else {
+		osk_touch_held = 0;
+	}
+	if(!used_by_osk && (ptr_down || ((px != last_ptr_x || py != last_ptr_y) && (px || py)))) {
 		cursor_x = (px + 0x7fff) * (double)scr_w / 0xfffe;
 		cursor_y = (py + 0x7fff) * (double)scr_h / 0xfffe;
 	}
@@ -696,12 +1042,12 @@ static void process_input(void)
 	if(cursor_x > scr_w - 1) cursor_x = scr_w - 1;
 	if(cursor_y > scr_h - 1) cursor_y = scr_h - 1;
 
-	if(input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED)) state |= 0x01;
+	if(ptr_down && !used_by_osk) state |= 0x01;
 	if(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT)) state |= 0x01;
 	if(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_MIDDLE)) state |= 0x02;
 	if(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_RIGHT)) state |= 0x04;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R)) state |= 0x01;
-	if(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L)) state |= 0x04;
+	if(pad0 & (1u << RETRO_DEVICE_ID_JOYPAD_R)) state |= 0x01;
+	if(pad0 & (1u << RETRO_DEVICE_ID_JOYPAD_L)) state |= 0x04;
 	if(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_WHEELUP)) sy = -1;
 	if(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_WHEELDOWN)) sy = 1;
 
@@ -945,6 +1291,21 @@ static void check_variables(void)
 		cursor_speed = atoi(var.value);
 	if(cursor_speed <= 0) cursor_speed = 4;
 
+	var.key = "varvara_osk_button";
+	var.value = NULL;
+	if(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+		if(!strcmp(var.value, "R3")) osk_toggle_id = 15;
+		else if(!strcmp(var.value, "L2")) osk_toggle_id = 12;
+		else if(!strcmp(var.value, "R2")) osk_toggle_id = 13;
+		else if(!strcmp(var.value, "Select+Start")) osk_toggle_id = 100;
+		else if(!strcmp(var.value, "Disabled")) osk_toggle_id = -1;
+		else osk_toggle_id = 14;
+	}
+
+	var.key = "varvara_multiplayer";
+	var.value = NULL;
+	multiplayer = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !strcmp(var.value, "enabled");
+
 	var.key = "varvara_file_root";
 	var.value = NULL;
 	if(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && !strcmp(var.value, "Save folder"))
@@ -963,6 +1324,8 @@ RETRO_API void retro_set_environment(retro_environment_t cb)
 	static const struct retro_variable vars[] = {
 		{"varvara_file_root", "File device folder; ROM folder|Save folder"},
 		{"varvara_cursor_speed", "Right-stick cursor speed; 4|2|6|8|12|16"},
+		{"varvara_osk_button", "On-screen keyboard button; L3|R3|L2|R2|Select+Start|Disabled"},
+		{"varvara_multiplayer", "Controllers 2-4 (player port); disabled|enabled"},
 		{NULL, NULL}};
 	struct retro_log_callback logging;
 	environ_cb = cb;
@@ -985,7 +1348,7 @@ RETRO_API void retro_get_system_info(struct retro_system_info *info)
 {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "Varvara (Uxn)";
-	info->library_version = "1.0.0";
+	info->library_version = "1.1.0";
 	info->valid_extensions = "rom|uxn";
 	info->need_fullpath = true;
 	info->block_extract = false;
@@ -1026,8 +1389,11 @@ static int machine_boot(void)
 	memset(files, 0, sizeof(files));
 	memset(palette, 0, sizeof(palette));
 	halted = shutdown_requested = 0;
-	last_buttons = 0;
+	memset(last_buttons, 0, sizeof(last_buttons));
 	last_mouse_state = 0;
+	osk_open = osk_shift = osk_caps = 0;
+	osk_row = osk_col = 0;
+	keyq_r = keyq_w = 0;
 	con_len[0] = con_len[1] = 0;
 
 	ram = (Uint8 *)calloc(RAM_BANKS, BANK_SIZE);
@@ -1064,6 +1430,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
 		{0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT, "Right"},
 		{0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R, "Mouse left click"},
 		{0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L, "Mouse right click"},
+		{0, RETRO_DEVICE_JOYPAD, 0, 14, "On-screen keyboard (L3, see options)"},
 		{0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Mouse X"},
 		{0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Mouse Y"},
 		{0, 0, 0, 0, NULL}};
@@ -1136,12 +1503,116 @@ RETRO_API void retro_run(void)
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &av.geometry);
 	}
 	screen_render();
+	if(osk_open) osk_draw();
 	video_cb(framebuffer, scr_w, scr_h, (size_t)scr_w * sizeof(Uint32));
 }
 
-RETRO_API size_t retro_serialize_size(void) { return 0; }
-RETRO_API bool retro_serialize(void *data, size_t size) { (void)data; (void)size; return false; }
-RETRO_API bool retro_unserialize(const void *data, size_t size) { (void)data; (void)size; return false; }
+/* ------------------------------------------------------------------ */
+/* Save states                                                         */
+/* Fixed size: all RAM banks, devices, stacks, both screen layers packed */
+/* as 4 bits per pixel at the maximum screen size, and audio channels.  */
+
+#define STATE_MAGIC 0x56525631u /* "VRV1" */
+
+typedef struct {
+	Uint8 *p;
+	size_t pos, cap;
+	int writing, ok;
+} StateBuf;
+
+static void sio(StateBuf *b, void *data, size_t n)
+{
+	if(b->pos + n > b->cap) { b->ok = 0; return; }
+	if(b->p) {
+		if(b->writing) memcpy(b->p + b->pos, data, n);
+		else memcpy(data, b->p + b->pos, n);
+	}
+	b->pos += n;
+}
+#define SIO(b, x) sio((b), &(x), sizeof(x))
+
+static void state_io(StateBuf *b)
+{
+	static Uint8 packed[SCREEN_MAX * SCREEN_MAX / 2];
+	Uint32 magic = STATE_MAGIC;
+	int32_t w = scr_w, h = scr_h;
+	double cx = cursor_x, cy = cursor_y;
+	size_t i, n;
+
+	SIO(b, magic);
+	if(!b->writing && b->p && magic != STATE_MAGIC) { b->ok = 0; return; }
+	if(b->p && ram) sio(b, ram, (size_t)RAM_BANKS * BANK_SIZE);
+	else b->pos += (size_t)RAM_BANKS * BANK_SIZE;
+	SIO(b, dev);
+	SIO(b, wst);
+	SIO(b, rst);
+	SIO(b, halted);
+	SIO(b, chan);
+	SIO(b, last_buttons);
+	SIO(b, last_mouse_state);
+	SIO(b, cx);
+	SIO(b, cy);
+	SIO(b, osk_open);
+	SIO(b, osk_row);
+	SIO(b, osk_col);
+	SIO(b, osk_shift);
+	SIO(b, osk_caps);
+	SIO(b, w);
+	SIO(b, h);
+
+	if(b->writing && b->p) {
+		n = (size_t)scr_w * scr_h;
+		memset(packed, 0, sizeof(packed));
+		for(i = 0; i < n; i++) {
+			Uint8 v = (Uint8)((layer_fg[i] << 2) | layer_bg[i]);
+			packed[i >> 1] |= (i & 1) ? v : (Uint8)(v << 4);
+		}
+	}
+	sio(b, packed, sizeof(packed));
+	if(!b->writing && b->p && b->ok) {
+		if(w < 8 || h < 8 || w > SCREEN_MAX || h > SCREEN_MAX) { b->ok = 0; return; }
+		if(w != scr_w || h != scr_h) screen_resize(w, h);
+		n = (size_t)scr_w * scr_h;
+		for(i = 0; i < n; i++) {
+			Uint8 v = (i & 1) ? (packed[i >> 1] & 0xf) : (packed[i >> 1] >> 4);
+			layer_fg[i] = v >> 2;
+			layer_bg[i] = v & 3;
+		}
+		cursor_x = cx;
+		cursor_y = cy;
+		system_palette();
+		file_reset(&files[0]);
+		file_reset(&files[1]);
+		keyq_r = keyq_w;
+		geometry_changed = 1;
+	}
+}
+
+RETRO_API size_t retro_serialize_size(void)
+{
+	StateBuf b = {NULL, 0, (size_t)-1, 1, 1};
+	state_io(&b);
+	return b.pos;
+}
+
+RETRO_API bool retro_serialize(void *data, size_t size)
+{
+	StateBuf b;
+	if(!ram) return false;
+	b.p = (Uint8 *)data; b.pos = 0; b.cap = size; b.writing = 1; b.ok = 1;
+	state_io(&b);
+	return b.ok;
+}
+
+RETRO_API bool retro_unserialize(const void *data, size_t size)
+{
+	StateBuf b;
+	if(!ram) return false;
+	b.p = (Uint8 *)data; b.pos = 0; b.cap = size; b.writing = 0; b.ok = 1;
+	state_io(&b);
+	return b.ok;
+}
+
 RETRO_API void retro_cheat_reset(void) {}
 RETRO_API void retro_cheat_set(unsigned i, bool e, const char *c) { (void)i; (void)e; (void)c; }
 RETRO_API unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }

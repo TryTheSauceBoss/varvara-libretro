@@ -27,6 +27,10 @@ jobs:
           grep -q "PPPPPPPPPPPPPPPPPPPPPPP" log.txt
           ! grep -q "F" <(grep "\[Varvara\] P" log.txt)
           test "$(cat out.txt)" = "hi"
+          grep -q "C12" log.txt            # player 2 event
+          grep -q 'C00`' log.txt           # on-screen keyboard typed a key
+          grep -q "C00Q" log.txt           # on-screen keyboard shift
+          grep -q "video MATCH audio MATCH" log.txt   # save-state determinism
 
       - name: Android (arm64-v8a + armeabi-v7a)
         run: |

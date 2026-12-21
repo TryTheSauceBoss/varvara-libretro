@@ -35,7 +35,7 @@
  #0100 #28 DEO2 #00a0 #2a DEO2 #82 #2e DEO
  BRK
 @chk EQU2 ?ok #46 #18 DEO JMP2r @ok #50 #18 DEO JMP2r
-@on-ctrl #43 #18 DEO #82 DEI #30 ADD #18 DEO #83 DEI DUP ?has POP #0a #18 DEO BRK @has #18 DEO #0a #18 DEO BRK
+@on-ctrl #43 #18 DEO #84 DEI #30 ADD #18 DEO #82 DEI #30 ADD #18 DEO #83 DEI DUP ?has POP #0a #18 DEO BRK @has #18 DEO #0a #18 DEO BRK
 @on-mouse #96 DEI ?down BRK @down #4d #18 DEO #0a #18 DEO BRK
 @on-audio #41 #18 DEO #55 #18 DEO #0a #18 DEO BRK
 @on-frame BRK

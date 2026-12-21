@@ -6,16 +6,16 @@ A single-file libretro core for the [Uxn/Varvara](https://wiki.xxiivv.com/site/v
 
 | Device | Status |
 |---|---|
-| System | Palette, expansion (fill/copy, 16 banks), debug, halt → closes content |
-| Console | Output goes to the RetroArch log |
+| System | Palette, expansion (fill/copy, 16 banks), metadata (logged), debug, halt → closes content |
+| Console | Output goes to the RetroArch log; typed keys go to console-only ROMs as stdin |
 | Screen | Two layers, pixel/fill, 1bpp/2bpp sprites, auto/repeat, runtime resize (up to 2048×2048) |
-| Audio | 4 channels, ADSR, looping/one-shot, stereo volume, end-of-note vectors |
-| Controller | RetroPad + keyboard (typing works) |
+| Audio | 4 channels, ADSR (15ths of a second), note-off release, looping/one-shot, interpolation, click-free crossfade, end-of-note vectors |
+| Controller | RetroPad + keyboard, built-in on-screen keyboard, players 2–4 via the player port (option) |
 | Mouse | Touchscreen, real mouse + wheel, or right stick with R1/L1 clicks |
 | File ×2 | Read/write/append/delete/stat and directory listing, sandboxed to one folder |
 | Datetime | Local time |
 
-Save states are not supported yet.
+Save states, rewind and run-ahead are supported (states are ~1.8 MB, deterministic). Open files are closed when a state is loaded.
 
 ## Controls
 
@@ -25,6 +25,9 @@ Save states are not supported yet.
 | D-pad | Arrows |
 | Right stick | Move mouse cursor |
 | R1 / L1 | Mouse left / right click |
+| L3 | On-screen keyboard (button configurable) |
+
+On-screen keyboard: D-pad moves, A types, B backspace, Y shift, X space, Start enter; or just tap keys on a touchscreen.
 
 ## Install (Android)
 
@@ -38,7 +41,9 @@ ROMs/Varvara/*.rom                      ← anywhere you like
 
 No BIOS or system files are needed.
 
-Core options: **File device folder** (ROM folder or `saves/varvara`), **Right-stick cursor speed**.
+Core options: **File device folder** (ROM folder or `saves/varvara`), **Right-stick cursor speed**, **On-screen keyboard button**, **Controllers 2-4**.
+
+Screen size limit: 1024×1024.
 
 ## Building
 
